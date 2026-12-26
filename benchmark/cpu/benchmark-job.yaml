@@ -1,0 +1,30 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cpu-benchmark
+  namespace: energyaware-test
+  labels:
+    kueue.x-k8s.io/queue-name: default
+spec:
+  parallelism: 1
+  completions: 1
+  template:
+    metadata:
+      labels:
+        app: cpu-benchmark
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: cpu-benchmark
+          image: energyaware-cpu-benchmark:1.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: BENCHMARK_DURATION
+              value: "60"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "256Mi"

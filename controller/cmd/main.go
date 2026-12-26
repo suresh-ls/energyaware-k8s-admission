@@ -48,6 +48,8 @@ import (
 	cost "github.com/suresh-ls/energyaware-k8s-admission/controller/internal/signals/adapters/cost"
 	demand "github.com/suresh-ls/energyaware-k8s-admission/controller/internal/signals/adapters/demand"
 	// +kubebuilder:scaffold:imports
+	"github.com/joho/godotenv"
+	"log"
 )
 
 var (
@@ -84,6 +86,10 @@ func init() {
 
 // nolint:gocyclo
 func main() {
+	if err := godotenv.Load("../.env"); err != nil {
+		log.Println("No .env file found; using existing environment variables")
+	}
+
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
