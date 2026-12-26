@@ -22,3 +22,19 @@ cover.out
 # macOS metadata anywhere in the repository
 .DS_Store
 **/.DS_Store
+
+# Local environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Logging
+energygate.log
+*.log
+
+# Local binaries
+*.exe
+
+# Python cache
+__pycache__/
+*.pyc
