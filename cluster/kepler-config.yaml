@@ -1,0 +1,40 @@
+log:
+  level: debug
+  format: text
+
+host:
+  sysfs: /host/sys
+  procfs: /host/proc
+
+monitor:
+  interval: 5s
+  staleness: 500ms
+  maxTerminated: 100
+  minTerminatedEnergyThreshold: 10
+
+cpu:
+  preferredMeters:
+    - fake
+
+exporter:
+  prometheus:
+    enabled: true
+    debugCollectors:
+      - go
+    metricsLevel:
+      - node
+      - process
+      - container
+      - vm
+      - pod
+
+web:
+  listenAddresses:
+    - :28282
+
+kube:
+  enabled: false
+
+dev:
+  fake-cpu-meter:
+    enabled: true

@@ -34,7 +34,7 @@ func (e *Engine) evaluateCloudSpot(ctx context.Context, workload WorkloadRequest
 		return true, nil
 	}
 	// For opt-in workloads, power and budget are hard constraints even at a
-	// deadline. Legacy workloads keep their existing emergency behavior.
+	// deadline.
 	if demandCapExceeded(current.DemandCap.Utilization, current.DemandCap.Status) {
 		e.waitForCloudSpot(workload, now, decision, "cloud spot workload blocked by demand cap")
 		return true, nil
