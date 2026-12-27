@@ -93,12 +93,16 @@ type controllerSpotSignals struct{ price float64 }
 
 func (s *controllerSpotSignals) GetSignals(_ context.Context, region string) (signals.SignalSet, error) {
 	now := time.Now().UTC()
-	base := signals.Signal{Provider: "test", Region: region, Timestamp: now, ValidUntil: now.Add(time.Minute)}
+	base := signals.Signal{
+		Provider: "test", Region: region, Timestamp: now, CollectedAt: now,
+		ValidUntil: now.Add(time.Minute),
+	}
 	carbon, cost, demand := base, base, base
-	carbon.SignalType, carbon.Unit, carbon.Value = signals.SignalTypeCarbon, "gCO2e/kWh", 500
-	cost.SignalType, cost.Unit, cost.Value, cost.Region = signals.SignalTypeCost, "INR/kWh", 8, signals.RegionAllIndia
+	carbon.SignalType, carbon.Unit, carbon.Value, carbon.Quality = signals.SignalTypeCarbon, "gCO2e/kWh", 500, "FRESH"
+	cost.SignalType, cost.Unit, cost.Value, cost.Region, cost.Quality = signals.SignalTypeCost, "INR/kWh", 8, signals.RegionAllIndia, "reported"
 	demand.SignalType, demand.Unit, demand.Value = signals.SignalTypeDemandCap, "kW", 50
 	demand.Cap, demand.Utilization, demand.Status = 100, .5, "WITHIN_CAP"
+	demand.Quality = "FRESH"
 	return signals.SignalSet{Carbon: carbon, Cost: cost, DemandCap: demand}, nil
 }
 

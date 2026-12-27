@@ -75,6 +75,9 @@ func (e *Engine) Evaluate(
 		return Decision{}, err
 	}
 
+	region := normalizeRegion(workload.Region)
+	now := e.clock()
+
 	if err := validateWorkload(workload); err != nil {
 		log.Error(
 			err,
@@ -89,9 +92,6 @@ func (e *Engine) Evaluate(
 
 		return Decision{}, err
 	}
-
-	region := normalizeRegion(workload.Region)
-	now := e.clock()
 
 	log.Info(
 		"Decision evaluation started",
@@ -115,6 +115,15 @@ func (e *Engine) Evaluate(
 		)
 
 		return Decision{}, err
+	}
+
+	if !workload.Deadline.After(now) {
+		return Decision{
+			Action:      ActionReject,
+			Reason:      "workload deadline has already passed",
+			Region:      region,
+			EvaluatedAt: now,
+		}, nil
 	}
 
 	// Retrieve current signals.
@@ -245,7 +254,8 @@ func (e *Engine) Evaluate(
 		return result, err
 	}
 
-	// Demand is a hard operational constraint.
+	// Demand is a hard operational constraint and cannot be overridden by
+	// priority or deadline pressure.
 	if demandCapExceeded(
 		currentSignals.DemandCap.Utilization,
 		currentSignals.DemandCap.Status,
@@ -257,32 +267,10 @@ func (e *Engine) Evaluate(
 			logging.FieldWorkload, workload.Name,
 			logging.FieldRegion, region,
 			logging.FieldStatus, logging.StatusSuccess,
-			"decision", "WAIT",
+			"decision", string(result.Action),
 		)
 
-		if deadlineAllowsImmediateRun(workload, now) {
-			result.Reason =
-				"running as a deadline emergency despite the current demand-cap breach"
-
-			log.Info(
-				"Decision completed",
-				logging.FieldComponent, logging.ComponentDecisionEngine,
-				logging.FieldOperation, "evaluate",
-				logging.FieldWorkload, workload.Name,
-				logging.FieldRegion, region,
-				logging.FieldStatus, logging.StatusSuccess,
-				logging.FieldDuration, logging.SinceMillis(start),
-				"decision", string(result.Action),
-				"reason", result.Reason,
-			)
-
-			return result, nil
-		}
-
-		result.Action = ActionWait
-		result.Reason =
-			"current demand cap is exceeded; re-evaluate later"
-		result.RequeueAfter = e.config.DefaultRequeueAfter
+		e.setDemandCapDecision(workload, now, &result)
 
 		log.Info(
 			"Decision completed",
@@ -499,7 +487,7 @@ func (e *Engine) Evaluate(
 
 		if e.config.ForecastFailurePolicy == ForecastFailureWait {
 			result.Action = ActionWait
-			result.Reason = "carbon forecast unavailable; waiting for forecast data"
+			result.Reason = "cost forecast unavailable; waiting for forecast data"
 			result.RequeueAfter = e.config.DefaultRequeueAfter
 			result.Metadata["forecast"] = "unavailable; waiting for forecast"
 		} else {
@@ -637,7 +625,13 @@ func (e *Engine) Evaluate(
 			continue
 		}
 
-		if !futureDemandCoversWindow(demandForecast, startTime, startTime.Add(workload.ExpectedRuntime)) {
+		if !futureDemandCoversWindow(
+			demandForecast,
+			region,
+			now,
+			startTime,
+			startTime.Add(workload.ExpectedRuntime),
+		) {
 			continue
 		}
 
@@ -804,6 +798,21 @@ func validateSignalSet(s signals.SignalSet, region string, now time.Time) error 
 				expectedRegion,
 			)
 		}
+		if strings.TrimSpace(c.signal.Provider) == "" {
+			return fmt.Errorf("%s signal provider is required", c.name)
+		}
+		if c.signal.Timestamp.IsZero() {
+			return fmt.Errorf("%s signal timestamp is required", c.name)
+		}
+		if c.signal.Timestamp.After(now) && c.typ != signals.SignalTypeCost {
+			return fmt.Errorf("%s non-forecast signal timestamp is in the future", c.name)
+		}
+		if !c.signal.CollectedAt.IsZero() && c.signal.CollectedAt.After(now.Add(time.Minute)) {
+			return fmt.Errorf("%s signal collected_at is too far in the future", c.name)
+		}
+		if c.signal.IsForecast {
+			return fmt.Errorf("%s current signal is marked as a forecast", c.name)
+		}
 		if math.IsNaN(c.signal.Value) ||
 			math.IsInf(c.signal.Value, 0) ||
 			c.signal.Value < 0 {
@@ -811,6 +820,12 @@ func validateSignalSet(s signals.SignalSet, region string, now time.Time) error 
 		}
 		if c.signal.ValidUntil.IsZero() || !c.signal.ValidUntil.After(now) {
 			return fmt.Errorf("%s signal is expired or has no valid_until", c.name)
+		}
+		if !validCurrentSignalUnit(c.typ, c.signal.Unit) {
+			return fmt.Errorf("%s signal has unsupported unit %q", c.name, c.signal.Unit)
+		}
+		if !validCurrentSignalQuality(c.typ, c.signal.Quality) {
+			return fmt.Errorf("%s signal has unsupported or stale quality %q", c.name, c.signal.Quality)
 		}
 	}
 
@@ -832,7 +847,7 @@ func validateSignalSet(s signals.SignalSet, region string, now time.Time) error 
 	}
 
 	expectedStatus := "WITHIN_CAP"
-	if demand.Value >= demand.Cap {
+	if demand.Value > demand.Cap {
 		expectedStatus = "EXCEEDED"
 	}
 	if !strings.EqualFold(strings.TrimSpace(demand.Status), expectedStatus) {
@@ -840,6 +855,43 @@ func validateSignalSet(s signals.SignalSet, region string, now time.Time) error 
 	}
 
 	return nil
+}
+
+func validCurrentSignalUnit(signalType, unit string) bool {
+	switch signalType {
+	case signals.SignalTypeCarbon:
+		return unit == "gCO2eq/kWh" || unit == "gCO2e/kWh"
+	case signals.SignalTypeCost:
+		return unit == "INR/kWh"
+	case signals.SignalTypeDemandCap:
+		return unit == "W" || unit == "kW"
+	default:
+		return false
+	}
+}
+
+func validCurrentSignalQuality(signalType, quality string) bool {
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "fresh", "cached", "simulated", "reported", "possibly_stale":
+	default:
+		return false
+	}
+
+	switch signalType {
+	case signals.SignalTypeCarbon:
+		return strings.EqualFold(strings.TrimSpace(quality), "fresh") ||
+			strings.EqualFold(strings.TrimSpace(quality), "cached")
+	case signals.SignalTypeCost:
+		return strings.EqualFold(strings.TrimSpace(quality), "reported") ||
+			strings.EqualFold(strings.TrimSpace(quality), "possibly_stale") ||
+			strings.EqualFold(strings.TrimSpace(quality), "cached")
+	case signals.SignalTypeDemandCap:
+		return strings.EqualFold(strings.TrimSpace(quality), "fresh") ||
+			strings.EqualFold(strings.TrimSpace(quality), "cached") ||
+			strings.EqualFold(strings.TrimSpace(quality), "simulated")
+	default:
+		return false
+	}
 }
 
 func isUsableForecast(
@@ -952,27 +1004,89 @@ func forecastCoversWindow(signal signals.Signal, start, end time.Time) bool {
 	return !signal.ValidUntil.Before(end)
 }
 
-func futureDemandCoversWindow(forecasts []signals.Signal, start, end time.Time) bool {
+func futureDemandCoversWindow(
+	forecasts []signals.Signal,
+	region string,
+	now, start, end time.Time,
+) bool {
 	for _, signal := range forecasts {
-		if !signal.IsForecast ||
-			!strings.EqualFold(strings.TrimSpace(signal.SignalType), signals.SignalTypeDemandCap) ||
-			strings.TrimSpace(signal.Region) == "" ||
-			signal.Timestamp.IsZero() ||
-			signal.ValidUntil.IsZero() ||
-			signal.ValidUntil.Before(end) {
+		if !validDemandForecast(signal, region, now) ||
+			signal.ValidUntil.Before(end) ||
+			signal.Timestamp.After(start) {
 			continue
 		}
-		if signal.Timestamp.After(end) {
-			continue
-		}
-		if signal.Utilization >= 1 || strings.EqualFold(strings.TrimSpace(signal.Status), "EXCEEDED") {
+		if signal.Value > signal.Cap ||
+			signal.Utilization > 1 ||
+			strings.EqualFold(strings.TrimSpace(signal.Status), "EXCEEDED") {
 			return false
 		}
-		if signal.Timestamp.Before(start) || signal.Timestamp.Equal(start) {
-			return true
-		}
+		return true
 	}
 	return false
+}
+
+func validDemandForecast(signal signals.Signal, region string, now time.Time) bool {
+	if !signal.IsForecast ||
+		!strings.EqualFold(strings.TrimSpace(signal.SignalType), signals.SignalTypeDemandCap) ||
+		!sameRegion(signal.Region, region) ||
+		strings.TrimSpace(signal.Provider) == "" ||
+		(signal.Unit != "W" && signal.Unit != "kW") ||
+		signal.Timestamp.IsZero() ||
+		signal.CollectedAt.IsZero() ||
+		signal.CollectedAt.After(now.Add(time.Minute)) ||
+		signal.ValidUntil.IsZero() ||
+		!signal.ValidUntil.After(now) ||
+		!strings.EqualFold(strings.TrimSpace(signal.Quality), "FRESH") {
+		return false
+	}
+	if math.IsNaN(signal.Value) ||
+		math.IsInf(signal.Value, 0) ||
+		signal.Value < 0 ||
+		math.IsNaN(signal.Cap) ||
+		math.IsInf(signal.Cap, 0) ||
+		signal.Cap <= 0 ||
+		math.IsNaN(signal.Utilization) ||
+		math.IsInf(signal.Utilization, 0) ||
+		signal.Utilization < 0 {
+		return false
+	}
+	if math.Abs(signal.Utilization-signal.Value/signal.Cap) > 1e-9 {
+		return false
+	}
+	expectedStatus := "WITHIN_CAP"
+	if signal.Value > signal.Cap {
+		expectedStatus = "EXCEEDED"
+	}
+	return strings.EqualFold(strings.TrimSpace(signal.Status), expectedStatus)
+}
+
+func (e *Engine) setDemandCapDecision(
+	workload WorkloadRequest,
+	now time.Time,
+	decision *Decision,
+) {
+	latestStart := now.Add(workload.MaxDelay)
+	deadlineStart := workload.Deadline.Add(-workload.ExpectedRuntime)
+	if deadlineStart.Before(latestStart) {
+		latestStart = deadlineStart
+	}
+	if !latestStart.After(now) {
+		decision.Action = ActionReject
+		decision.Reason = "current demand cap is exceeded and no feasible future execution window remains"
+		return
+	}
+
+	delay := min(e.config.DefaultRequeueAfter, latestStart.Sub(now))
+	if delay < time.Second {
+		decision.Action = ActionReject
+		decision.Reason = "current demand cap is exceeded and no retry can occur before the last feasible start time"
+		return
+	}
+	decision.Action = ActionWait
+	decision.Reason = "current demand cap is exceeded; waiting for a feasible execution window"
+	// Kueue rounds retry durations up to whole seconds. Round down here so the
+	// scheduled retry cannot pass the last feasible execution start time.
+	decision.RequeueAfter = delay.Truncate(time.Second)
 }
 
 func deadlineAllowsImmediateRun(w WorkloadRequest, now time.Time) bool {

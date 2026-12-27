@@ -102,6 +102,9 @@ func (c Config) Validate() error {
 	if c.PriorityDeadlineBuffer < 0 {
 		return fmt.Errorf("priority deadline buffer cannot be negative")
 	}
+	if c.PriorityRunThreshold < 0 {
+		return fmt.Errorf("priority run threshold cannot be negative")
+	}
 
 	return nil
 }
